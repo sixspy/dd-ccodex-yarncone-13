@@ -53,27 +53,36 @@ def start_dye_cycle(
         {"vat_code": vat_code, "lot_id": lot_id, "token": request_token}
     )
     with session() as conn:
-        row = conn.execute(
-            "SELECT occupied_lot_id FROM vat_registry WHERE vat_code=?", (vat_code,)
-        ).fetchone()
-        if row and row["occupied_lot_id"] and int(row["occupied_lot_id"]) != lot_id:
-            raise ValueError(dual_request_vat_occupancy.RULE_LABEL)
-        conn.execute(
-            "UPDATE vat_registry SET occupied_lot_id=?, occupied_since=? WHERE vat_code=?",
-            (lot_id, utc_now(), vat_code),
-        )
-        conn.execute(
-            "UPDATE yarn_lots SET status=?, vat_code=? WHERE id=?",
-            ("dyeing", vat_code, lot_id),
-        )
-        append_timeline_event(
-            conn,
-            lot_id,
-            "dye_start",
-            "染程开计",
-            f"染缸 {vat_code} 开始染色循环",
-            actor,
-        )
+        # 甲写法：抢锁与正式占用在同一数据库事务内完成。BEGIN IMMEDIATE 立刻
+        # 取得写锁，串行化所有并发抢缸请求——后到者在本事务提交前读不到空位。
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # 原子占位：仅当缸仍空、或已由同一批占住时才升正；否则 rowcount=0，
+            # 正式占用行不增（后来者抢锁失败）。
+            cur = conn.execute(
+                "UPDATE vat_registry SET occupied_lot_id=?, occupied_since=? "
+                "WHERE vat_code=? AND (occupied_lot_id IS NULL OR occupied_lot_id=?)",
+                (lot_id, utc_now(), vat_code, lot_id),
+            )
+            if cur.rowcount == 0:
+                raise ValueError(dual_request_vat_occupancy.RULE_LABEL)
+            conn.execute(
+                "UPDATE yarn_lots SET status=?, vat_code=? WHERE id=?",
+                ("dyeing", vat_code, lot_id),
+            )
+            append_timeline_event(
+                conn,
+                lot_id,
+                "dye_start",
+                "染程开计",
+                f"染缸 {vat_code} 开始染色循环",
+                actor,
+            )
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
     return {"ok": True, "vat_code": vat_code, "lot_id": lot_id, "occupancy_stub": occupancy_stub}
 
 
